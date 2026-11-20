@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -277,7 +278,12 @@ func (s *Service) objectsToUpload(
 			return nil, err
 		}
 
-		if err := s.dropStaleNarinfos(ctx, present, existingObjects, objectsMap); err != nil {
+		lostNars, err := s.dropStaleNarinfos(ctx, present, existingObjects, objectsMap)
+		if err != nil {
+			return nil, err
+		}
+
+		if err := markLost(ctx, pool, existingObjects, present, lostNars); err != nil {
 			return nil, err
 		}
 	}
@@ -293,10 +299,64 @@ func (s *Service) objectsToUpload(
 	return uploadObjects, nil
 }
 
+// markLost tombstones the rows of what a verifying push asks to upload
+// again: the files S3 lost, the narinfos and listings that refer to a NAR
+// S3 lost, and the rows of those NARs. Like a row GC marked, a tombstoned
+// row is absent: a later push uploads it again, a claim of its narinfo key
+// is won rather than answered as published, and the commit or the
+// registration of an upload sets its refs to those of the push. A row read
+// tombstoned is left as it is: it counts as absent already, and tombstoning
+// it again would only reset GC's marks, which time the sweep. A row the
+// push read is tombstoned only while it still has the refs read, since
+// another push may have uploaded and committed it meanwhile. One that was
+// committed again with the same refs, as the same build, is tombstoned all
+// the same: the push then wins its narinfo, and the claim deletes the
+// narinfo file published meanwhile. Should the push die before it uploads
+// its own, the cache misses that narinfo until another push uploads it.
+func markLost(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	existingObjects []pg.GetExistingObjectsRow,
+	present map[string]bool,
+	lostNars []string,
+) error {
+	type object struct {
+		Key  string   `json:"key"`
+		Refs []string `json:"refs"`
+	}
+
+	lost := make([]object, 0, len(lostNars))
+
+	for _, obj := range existingObjects {
+		if !obj.DeletedAt.Valid && !present[obj.Key] {
+			lost = append(lost, object{Key: obj.Key, Refs: append([]string{}, obj.Refs...)})
+		}
+	}
+
+	for _, nar := range lostNars {
+		lost = append(lost, object{Key: nar})
+	}
+
+	if len(lost) == 0 {
+		return nil
+	}
+
+	encoded, err := json.Marshal(lost)
+	if err != nil {
+		return fmt.Errorf("failed to encode objects S3 lost: %w", err)
+	}
+
+	if err := pg.New(pool).MarkLostObjects(ctx, encoded); err != nil {
+		return fmt.Errorf("failed to mark objects S3 lost: %w", err)
+	}
+
+	return nil
+}
+
 // dropStaleNarinfos marks for re-upload narinfos (and their listings) that may point
-// at a NAR S3 has lost. The database records every NAR ever pushed for a
-// store path in the narinfo's refs, but the narinfo in S3 names only one of
-// them, and we cannot tell which without reading it. So any lost NAR marks
+// at a NAR S3 has lost, and returns the lost NARs. The database records every
+// NAR ever pushed for a store path in the narinfo's refs, but the narinfo in
+// S3 names only one of them, and we cannot tell which without reading it. So any lost NAR marks
 // the narinfo as stale. NARs carried by this push are skipped because they
 // will be in S3 again afterwards.
 func (s *Service) dropStaleNarinfos(
@@ -304,7 +364,7 @@ func (s *Service) dropStaleNarinfos(
 	present map[string]bool,
 	existingObjects []pg.GetExistingObjectsRow,
 	objectsMap map[string]objectWithRefs,
-) error {
+) ([]string, error) {
 	narsByNarinfo := make(map[string][]string)
 
 	var nars []string
@@ -323,12 +383,12 @@ func (s *Service) dropStaleNarinfos(
 	}
 
 	if len(nars) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	missing, err := s.checkS3ObjectsExist(ctx, nars)
 	if err != nil {
-		return fmt.Errorf("failed to verify recorded NARs in S3: %w", err)
+		return nil, fmt.Errorf("failed to verify recorded NARs in S3: %w", err)
 	}
 
 	for narinfo, refs := range narsByNarinfo {
@@ -346,7 +406,7 @@ func (s *Service) dropStaleNarinfos(
 		}
 	}
 
-	return nil
+	return slices.Collect(maps.Keys(missing)), nil
 }
 
 // dropMissingFromS3 removes from present the keys S3 does not have.
