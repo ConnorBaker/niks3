@@ -203,13 +203,19 @@ let
     cfg.httpAddr
     "--s3-endpoint"
     cfg.s3.endpoint
-    "--s3-bucket"
-    cfg.s3.bucket
     "--s3-use-ssl=${lib.boolToString cfg.s3.useSSL}"
     "--s3-bucket-lookup"
     cfg.s3.bucketLookup
     "--api-token-path"
     (toString cfg.apiTokenFile)
+  ]
+  ++ lib.optionals (cfg.s3.bucket != null) [
+    "--s3-bucket"
+    cfg.s3.bucket
+  ]
+  ++ lib.optionals (cfg.s3.prefix != null) [
+    "--s3-prefix"
+    cfg.s3.prefix
   ]
   ++ lib.optionals (cfg.s3.region != "") [
     "--s3-region"
@@ -304,6 +310,15 @@ in
       description = "The niks3-server package.";
     };
 
+    extraArgs = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = ''
+        Additional raw command-line arguments supplied to niks3-server.
+        Escape sequences like %h are interpreted by systemd.
+      '';
+    };
+
     httpAddr = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1:5751";
@@ -341,9 +356,16 @@ in
       };
 
       bucket = lib.mkOption {
-        type = lib.types.str;
+        type = lib.types.nullOr lib.types.str;
         example = "niks3-bucket";
-        description = "S3 bucket name.";
+        description = "S3 bucket name. If null, $NIKS3_S3_BUCKET is used.";
+      };
+
+      prefix = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "caches/nix";
+        description = "S3 prefix within the bucket. If unset, $NIKS3_S3_PREFIX is used.";
       };
 
       region = lib.mkOption {
@@ -817,7 +839,9 @@ in
         Type = "notify";
         NotifyAccess = "main";
         WatchdogSec = "30s";
-        ExecStart = "${lib.getExe' cfg.serverPackage "niks3-server"} ${utils.escapeSystemdExecArgs serverArgs}";
+        ExecStart =
+          "${lib.getExe' cfg.serverPackage "niks3-server"} ${utils.escapeSystemdExecArgs serverArgs}"
+          + lib.optionalString (cfg.extraArgs != "") " ${cfg.extraArgs}";
         User = cfg.user;
         Group = cfg.group;
         Restart = "always";

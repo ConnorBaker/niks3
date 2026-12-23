@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/url"
 )
 
 // createPendingClosureRequest is the request to create a pending closure.
@@ -64,7 +65,7 @@ type NarinfoMetadata struct {
 // CompletePendingClosure marks a closure or push (route) as complete after all objects have been uploaded.
 // This should be called after narinfos have been signed and uploaded.
 func (c *Client) CompletePendingClosure(ctx context.Context, route, closureID string) error {
-	reqURL := c.baseURL.JoinPath("api", route, closureID, "complete")
+	reqURL := c.baseURL.JoinPath("api", url.PathEscape(route), url.PathEscape(closureID), "complete")
 
 	if err := c.doJSONRequest(ctx, http.MethodPost, reqURL.String(), nil, nil, http.StatusOK, http.StatusNoContent); err != nil {
 		return err
@@ -75,9 +76,20 @@ func (c *Client) CompletePendingClosure(ctx context.Context, route, closureID st
 	return nil
 }
 
+// RealisationMetadata is a realisation for the server to sign.
+type RealisationMetadata struct {
+	DrvPath               string            `json:"drv_path,omitempty"`
+	OutputName            string            `json:"output_name,omitempty"`
+	ID                    string            `json:"id,omitempty"`
+	OutPath               string            `json:"out_path"`
+	DependentRealisations map[string]string `json:"dependent_realisations,omitempty"`
+}
+
 type signNarinfosRequest struct {
 	Narinfos map[string]NarinfoMetadata `json:"narinfos"`
 	Claim    bool                       `json:"claim"`
+	// Ignored by older servers.
+	Realisations map[string]RealisationMetadata `json:"realisations,omitempty"`
 }
 
 // SignedNarinfos is the server's answer to a sign request, by narinfo key.
@@ -91,13 +103,14 @@ type SignedNarinfos struct {
 	Published map[string]string `json:"published"`
 }
 
-// SignPendingClosure sends narinfo metadata to the server for signing.
-func (c *Client) SignPendingClosure(ctx context.Context, route, closureID string, narinfos map[string]NarinfoMetadata) (*SignedNarinfos, error) {
-	reqURL := c.baseURL.JoinPath("api", route, closureID, "sign")
+// SignPendingClosure has the server sign narinfos and realisations.
+func (c *Client) SignPendingClosure(ctx context.Context, route, closureID string, narinfos map[string]NarinfoMetadata, realisations map[string]RealisationMetadata) (*SignedNarinfos, error) {
+	reqURL := c.baseURL.JoinPath("api", url.PathEscape(route), url.PathEscape(closureID), "sign")
 
 	reqBody := signNarinfosRequest{
-		Narinfos: narinfos,
-		Claim:    true,
+		Narinfos:     narinfos,
+		Claim:        true,
+		Realisations: realisations,
 	}
 
 	var result SignedNarinfos
